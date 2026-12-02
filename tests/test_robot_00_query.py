@@ -1,4 +1,4 @@
-"""Tests for the query robot (`app.robots.robot_00_query`): automation query and the six loop sub-cases."""
+"""Tests for the query robot (`app.robots.robot_00_query`): automation query and loop behaviour."""
 
 from __future__ import annotations
 
@@ -15,8 +15,6 @@ from app.util.config import get_settings
 from tests.conftest import DEFAULT_QUERY_TEXT, FakeRepository, InstallSettings, MakeAbstract, MakeAnnotation, MakeReference, MakeSettings
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
-
     from destiny_sdk.references import Reference
     from destiny_sdk.robots import EnhancementResultEntry
 
@@ -127,7 +125,7 @@ def test_loop_task_without_batch_returns_false(
 # --- _loop_task: the six documented sub-cases ---------------------------------
 
 
-def test_case1_match_no_existing_annotation_creates_inclusion(
+def test_match_without_existing_annotation_creates_inclusion(
     fake_runner_dependencies: FakeRepository,
     make_settings: MakeSettings,
     install_settings: InstallSettings,
@@ -156,10 +154,10 @@ def test_case1_match_no_existing_annotation_creates_inclusion(
 @pytest.mark.parametrize(
     ("mode", "existing"),
     [
-        # Case 3: existing True annotation -> supersede with a fresh True annotation
-        pytest.param(EnhancementRunnerMode.match, True, id="case3-supersede-existing-true"),
-        # Case 4: existing False annotation -> supersede with True annotation
-        pytest.param(EnhancementRunnerMode.match, False, id="case4-flip-false-to-true"),
+        # Existing True annotation -> supersede with a fresh True annotation
+        pytest.param(EnhancementRunnerMode.match, True, id="supersede-existing-true"),
+        # Existing False annotation -> supersede with True annotation
+        pytest.param(EnhancementRunnerMode.match, False, id="flip-false-to-true"),
     ],
 )
 def test_match_supersedes_existing_annotation(
@@ -206,7 +204,7 @@ def test_match_derives_from_all_existing_abstracts(
     _did_work, submissions = _run_loop(runner, fake_runner_dependencies)
 
     (enhancement,) = [e for e in submissions if isinstance(e, Enhancement)]
-    assert enhancement.supersedes is None  # case 1: no existing annotation yet
+    assert enhancement.supersedes is None  # no existing annotation yet
     assert enhancement.derived_from == [a.id for a in abstracts]
 
 
@@ -235,10 +233,10 @@ def test_match_ignores_other_enhancements_when_deriving(
 @pytest.mark.parametrize(
     "existing",
     [
-        # Case 5: annotation no longer justified -> tombstone it
-        pytest.param(True, id="case5-retract-true"),
-        # Case 6: open exclusion chain closed by the unmatch query -> tombstone it
-        pytest.param(False, id="case6-retract-false"),
+        # Annotation no longer justified -> tombstone it
+        pytest.param(True, id="retract-true"),
+        # Open exclusion chain closed by the unmatch query -> tombstone it
+        pytest.param(False, id="retract-false"),
     ],
 )
 def test_unmatch_retracts_existing_annotation(
@@ -294,7 +292,7 @@ def test_superseded_annotation_in_payload_is_skipped(
     make_annotation: MakeAnnotation,
 ) -> None:
     """
-    The robot runs `find_enhancements(skip_superseded=True)`, so superseded records are filtered out.
+    The robot only considers live enhancements, so superseded records are filtered out.
 
     If a batch nevertheless contains both a superseded and its live successor, the superseded one is
     ignored and the live successor remains the single chain the robot supersedes.
@@ -329,7 +327,7 @@ def test_enhancements_from_other_sources_are_ignored(
     _did_work, submissions = _run_loop(runner, fake_runner_dependencies)
 
     (enhancement,) = [e for e in submissions if isinstance(e, Enhancement)]
-    assert enhancement.supersedes is None  # treated as case 1: no existing annotation of ours
+    assert enhancement.supersedes is None  # no existing annotation of ours
 
 
 def test_multiple_chains_fails_with_error(
@@ -364,13 +362,13 @@ def test_per_reference_exception_is_reported_as_error(
     bad = make_reference()
     good = make_reference()
 
-    def _exploding_find(reference: Reference, *_args: object, **_kwargs: object) -> Iterator[Enhancement]:
+    def _exploding_live(reference: Reference) -> list[Enhancement]:
         if reference.id == bad.id:
             msg = "kaboom"
             raise ValueError(msg)
-        return iter(())
+        return []
 
-    monkeypatch.setattr("app.robots.robot_00_query.find_enhancements", _exploding_find)
+    monkeypatch.setattr("app.util.chain.live_enhancements", _exploding_live)
     fake_runner_dependencies.queue_batch([bad, good])
 
     did_work, submissions = _run_loop(runner, fake_runner_dependencies)
@@ -380,7 +378,7 @@ def test_per_reference_exception_is_reported_as_error(
     assert [e.reference_id for e in errors] == [bad.id]
     assert "kaboom" in errors[0].message
     enhancements = [e for e in submissions if isinstance(e, Enhancement)]
-    assert [e.reference_id for e in enhancements] == [good.id]  # good reference treated as case 1
+    assert [e.reference_id for e in enhancements] == [good.id]
 
 
 def test_batch_is_always_submitted(
@@ -389,15 +387,13 @@ def test_batch_is_always_submitted(
     install_settings: InstallSettings,
     make_reference: MakeReference,
 ) -> None:
-    """Even a reference the unmatch mode cannot act on (no annotation) closes the batch with one submission."""
+    """Unmatching a reference with nothing to tombstone skips it, and still closes the batch."""
     runner = _make_runner(make_settings, install_settings, EnhancementRunnerMode.unmatch)
-    reference = make_reference()  # unmatch query guarantees an annotation, but if data is off, the batch must still close
+    reference = make_reference()
     fake_runner_dependencies.queue_batch([reference])
 
     did_work, submissions = _run_loop(runner, fake_runner_dependencies)
 
     assert did_work is True
     assert len(fake_runner_dependencies.submissions) == 1  # one batch-level submission call
-    # The un-actionable reference falls through to the `else` branch and is reported as an error
-    assert len(submissions) == 1
-    assert isinstance(submissions[0], LinkedRobotError)
+    assert submissions == []

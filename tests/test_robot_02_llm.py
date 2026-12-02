@@ -7,6 +7,7 @@ from uuid import uuid4
 import pytest
 from destiny_sdk.enhancements import BibliographicMetadataEnhancement, BooleanAnnotation, Enhancement, TombstoneEnhancement
 from destiny_sdk.references import Reference
+from destiny_sdk.robots import LinkedRobotError
 from destiny_sdk.visibility import Visibility
 
 from app.robots.robot_02_llm import EnhancementRunner
@@ -23,11 +24,21 @@ def _make_runner(
     return EnhancementRunner(name="llm")
 
 
-def _classifiable_reference(make_reference: MakeReference, make_annotation: MakeAnnotation, make_abstract: MakeAbstract, prefilter_source: str) -> Reference:
-    """Build a reference the prefilter included, with a title and abstract long enough to classify."""
+LONG_ABSTRACT = "Heatwaves and mortality. " * 20
+
+
+def _classifiable_reference(
+    make_reference: MakeReference,
+    make_annotation: MakeAnnotation,
+    make_abstract: MakeAbstract,
+    prefilter_source: str,
+    *,
+    prefilter: bool | None = True,
+    abstract: str = LONG_ABSTRACT,
+) -> Reference:
+    """Build a reference with a title and abstract, and a prefilter annotation unless `prefilter` is None."""
     reference = make_reference()
     reference.enhancements = [
-        make_annotation(reference.id, source=prefilter_source, scheme="domain-inclusion", label="destiny-prefilter", value=True),
         Enhancement(
             id=uuid4(),
             reference_id=reference.id,
@@ -36,8 +47,12 @@ def _classifiable_reference(make_reference: MakeReference, make_annotation: Make
             robot_version="0.0.0-test",
             content=BibliographicMetadataEnhancement(title="Heat and health"),
         ),
-        make_abstract(reference.id, abstract="Heatwaves and mortality. " * 20),
+        make_abstract(reference.id, abstract=abstract),
     ]
+    if prefilter is not None:
+        reference.enhancements.append(
+            make_annotation(reference.id, source=prefilter_source, scheme="domain-inclusion", label="destiny-prefilter", value=prefilter)
+        )
     return reference
 
 
@@ -119,7 +134,16 @@ def test_cascade_stops_at_first_exclusion_and_marks_skipped_prompts(
 
 
 @pytest.mark.parametrize("has_llm_annotation", [True, False])
-def test_withdrawn_prefilter_chain_retracts_llm_annotation(
+@pytest.mark.parametrize(
+    ("prefilter", "abstract", "reason"),
+    [
+        # The repository hides tombstoned chains from robots, so a withdrawn prefilter annotation arrives as none.
+        pytest.param(None, LONG_ABSTRACT, "Excluded upstream", id="prefilter-withdrawn"),
+        pytest.param(False, LONG_ABSTRACT, "Excluded upstream", id="prefilter-excluded"),
+        pytest.param(True, "Too short.", "Missing title or abstract", id="text-too-short"),
+    ],
+)
+def test_reference_it_cannot_classify_tombstones_llm_annotation_or_is_skipped(
     fake_runner_dependencies: FakeRepository,
     make_settings: MakeSettings,
     install_settings: InstallSettings,
@@ -127,13 +151,17 @@ def test_withdrawn_prefilter_chain_retracts_llm_annotation(
     make_annotation: MakeAnnotation,
     make_abstract: MakeAbstract,
     monkeypatch: pytest.MonkeyPatch,
+    prefilter: bool | None,
+    abstract: str,
+    reason: str,
     has_llm_annotation: bool,
 ) -> None:
-    """The repository hides tombstoned chains from robots, so a tombstoned prefilter annotation arrives as no prefilter annotation."""
     runner = _make_runner(monkeypatch, make_settings, install_settings)
-    reference = make_reference()
-    existing = make_annotation(reference.id, source=runner.settings.robot_name_llm, scheme="domain-inclusion", label="destiny-high-precision")
-    reference.enhancements = [make_abstract(reference.id), *([existing] if has_llm_annotation else [])]
+    settings = runner.settings
+    reference = _classifiable_reference(make_reference, make_annotation, make_abstract, settings.robot_name_prefilter, prefilter=prefilter, abstract=abstract)
+    existing = make_annotation(reference.id, source=settings.robot_name_llm, scheme="domain-inclusion", label="destiny-high-precision")
+    if has_llm_annotation:
+        reference.enhancements = [*(reference.enhancements or []), existing]
     fake_runner_dependencies.queue_batch([reference])
 
     asyncio.run(runner._loop_task())  # noqa: SLF001
@@ -142,6 +170,33 @@ def test_withdrawn_prefilter_chain_retracts_llm_annotation(
         (tombstone,) = fake_runner_dependencies.submitted
         assert isinstance(tombstone, Enhancement)
         assert isinstance(tombstone.content, TombstoneEnhancement)
+        assert tombstone.content.reason == reason
         assert tombstone.supersedes == existing.id
     else:
         assert fake_runner_dependencies.submitted == []
+
+
+def test_more_than_one_live_llm_annotation_is_an_error(
+    fake_runner_dependencies: FakeRepository,
+    make_settings: MakeSettings,
+    install_settings: InstallSettings,
+    make_reference: MakeReference,
+    make_annotation: MakeAnnotation,
+    make_abstract: MakeAbstract,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A robot can only supersede one enhancement per reference, so it can't resolve two chains."""
+    runner = _make_runner(monkeypatch, make_settings, install_settings, supersede_existing_llm=True)
+    settings = runner.settings
+    reference = _classifiable_reference(make_reference, make_annotation, make_abstract, settings.robot_name_prefilter)
+    reference.enhancements = [
+        *(reference.enhancements or []),
+        *(make_annotation(reference.id, source=settings.robot_name_llm, scheme="domain-inclusion", label="destiny-high-precision") for _ in range(2)),
+    ]
+    fake_runner_dependencies.queue_batch([reference])
+
+    asyncio.run(runner._loop_task())  # noqa: SLF001
+
+    (error,) = fake_runner_dependencies.submitted
+    assert isinstance(error, LinkedRobotError)
+    assert error.reference_id == reference.id

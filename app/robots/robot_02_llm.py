@@ -1,9 +1,7 @@
-"""Pre-filter robot using cheap and simple high-recall model."""
+"""LLM robot running a cascade of increasingly strict prompts."""
 
 import asyncio
 from collections import OrderedDict
-from typing import cast
-from uuid import UUID
 
 from destiny_sdk.enhancements import AnnotationEnhancement, BooleanAnnotation, Enhancement
 from litellm.exceptions import BadRequestError
@@ -11,6 +9,7 @@ from opentelemetry import trace
 
 from app.classifiers.llm import LLMClassifier, PromptConfig, PromptError
 from app.classifiers.runner import ClassificationRunner
+from app.util.chain import Task, Trigger
 from app.util.enhancements import ResultHandler
 
 # Failures that will recur for a reference no matter how often we retry.
@@ -29,16 +28,20 @@ class EnhancementRunner(ClassificationRunner):
         )
 
     @property
-    def parent_source(self) -> str:
-        return self.settings.robot_name_prefilter
+    def source(self) -> str:
+        return self.settings.robot_name_llm
 
     @property
-    def self_source(self) -> str:
-        return self.settings.robot_name_llm
+    def trigger(self) -> Trigger:
+        return Trigger(source=self.settings.robot_name_prefilter, scheme=self.settings.annotation_scheme_incl, label=self.settings.annotation_label_prefilter)
 
     @property
     def max_failure_rate(self) -> float | None:
         return self.settings.max_failure_rate_llm
+
+    def _skip_reason(self, existing: Enhancement) -> str | None:
+        # Temporary: the prompts haven't changed, so a live LLM annotation is still valid.
+        return None if self.settings.supersede_existing_llm else "Existing LLM annotation"
 
     async def _annotate_reference(self, text: str) -> list[BooleanAnnotation]:
         """Run every prompt over one reference, stopping at the first exclusion."""
@@ -61,41 +64,28 @@ class EnhancementRunner(ClassificationRunner):
             )
         return annotations
 
-    async def _handle_classification(self, results: ResultHandler, needs_classification: list[tuple[UUID, dict[str, list[Enhancement]]]]) -> None:
-        if not self.settings.supersede_existing_llm:
-            # Temporary: the prompts haven't changed, so a live LLM annotation is still valid.
-            for reference_id, enhancements in needs_classification:
-                if enhancements.get("self-anno"):
-                    results.skip(reference_id=reference_id, reason="Existing LLM annotation")
-            needs_classification = [(reference_id, enhancements) for reference_id, enhancements in needs_classification if not enhancements.get("self-anno")]
-
+    async def _enhance(self, results: ResultHandler, tasks: list[Task]) -> None:
         with self.tracer.start_as_current_span("llm.batch") as span:
-            span.set_attribute("app.reference.count", len(needs_classification))
-            texts = [cast("str", self._enhancements_to_text(enhancements)) for _reference_id, enhancements in needs_classification]
+            span.set_attribute("app.reference.count", len(tasks))
 
             # One coroutine per reference, each walking the whole prompt cascade, so a slow
             # prompt only delays its own reference rather than the whole batch.
-            outcomes = await asyncio.gather(
-                *(self._annotate_reference(reference) for reference in texts),
-                return_exceptions=True,
-            )
+            outcomes = await asyncio.gather(*(self._annotate_reference(task.text) for task in tasks), return_exceptions=True)
 
-            for (reference_id, enhancements), outcome in zip(needs_classification, outcomes, strict=True):
+            for task, outcome in zip(tasks, outcomes, strict=True):
                 if isinstance(outcome, BaseException):
                     if not isinstance(outcome, PERMANENT_ERRORS):
-                        # Returning nothing lets the lease lapse so the batch is redelivered
-                        # This leans on the repository's lease mechanism to retry a few times
+                        # Raising leaves the batch unsubmitted, so its lease lapses and the repository redelivers it.
                         self.loop_logger.error(f"Abandoning batch for redelivery: {outcome!r}")
                         span.set_status(trace.StatusCode.ERROR, f"abandoned for redelivery: {outcome!r}")
                         raise RuntimeError("Encountered transient error in LLM classifier.")
 
-                    # Report back "normal" errors
-                    results.fail(reference_id=reference_id, reason=f"{type(outcome).__name__}: {outcome}")
+                    results.fail(reference_id=task.reference_id, reason=f"{type(outcome).__name__}: {outcome}")
                     continue
 
-                # Submit annotations
                 results.enhance(
-                    reference_id=reference_id,
+                    reference_id=task.reference_id,
                     content=AnnotationEnhancement(annotations=outcome),
-                    **self._enhancement_context(enhancements),  # type: ignore[arg-type]
+                    supersedes=task.supersedes,
+                    derived_from=task.derived_from,
                 )

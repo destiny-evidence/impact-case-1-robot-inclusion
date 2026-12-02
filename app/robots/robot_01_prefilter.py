@@ -1,13 +1,12 @@
 """Pre-filter robot using cheap and simple high-recall model."""
 
 from itertools import batched
-from typing import cast
-from uuid import UUID
 
-from destiny_sdk.enhancements import AnnotationEnhancement, BooleanAnnotation, Enhancement
+from destiny_sdk.enhancements import AnnotationEnhancement, BooleanAnnotation
 
 from app.classifiers import load_classifier
 from app.classifiers.runner import ClassificationRunner
+from app.util.chain import Task, Trigger
 from app.util.enhancements import ResultHandler
 
 
@@ -17,44 +16,44 @@ class EnhancementRunner(ClassificationRunner):
         self.classifier = load_classifier(path=self.settings.model_prefilter)
 
     @property
-    def parent_source(self) -> str:
-        return self.settings.robot_name_query
+    def source(self) -> str:
+        return self.settings.robot_name_prefilter
 
     @property
-    def self_source(self) -> str:
-        return self.settings.robot_name_prefilter
+    def trigger(self) -> Trigger:
+        return Trigger(source=self.settings.robot_name_query, scheme=self.settings.annotation_scheme_query, label=self.settings.annotation_label_query)
 
     @property
     def max_failure_rate(self) -> float | None:
         return self.settings.max_failure_rate_prefilter
 
-    async def _handle_classification(self, results: ResultHandler, needs_classification: list[tuple[UUID, dict[str, list[Enhancement]]]]) -> None:
-        for index, batch in enumerate(batched(needs_classification, self.settings.batch_size_prefilter, strict=False)):
+    async def _enhance(self, results: ResultHandler, tasks: list[Task]) -> None:
+        for index, batch in enumerate(batched(tasks, self.settings.batch_size_prefilter, strict=False)):
             with self.tracer.start_as_current_span("prefilter.predict") as span:
                 span.set_attribute("app.batch.index", index)
                 span.set_attribute("app.reference.count", len(batch))
 
                 try:
-                    texts = [cast("str", self._enhancements_to_text(enhancements)) for _reference_id, enhancements in batch]
-                    y_pred = self.classifier.predict_proba(texts)
-                    span.set_attribute("app.prefilter.included", int((y_pred > self.classifier.threshold_).sum()))
-
-                    for (reference_id, enhancements), score in zip(batch, y_pred, strict=True):
-                        # Submit annotations
-                        results.enhance(
-                            reference_id=reference_id,
-                            content=AnnotationEnhancement(
-                                annotations=[
-                                    BooleanAnnotation(
-                                        scheme=self.settings.annotation_scheme_incl,
-                                        label=self.settings.annotation_label_prefilter,
-                                        value=score > self.classifier.threshold_,
-                                        score=score,
-                                    )
-                                ],
-                            ),
-                            **self._enhancement_context(enhancements),  # type: ignore[arg-type]
-                        )
+                    scores = self.classifier.predict_proba([task.text for task in batch])
                 except Exception as e:  # noqa: BLE001
-                    for reference_id, _enhancements in batch:
-                        results.fail(reference_id=reference_id, reason=f"Failed to classify: {e}")
+                    for task in batch:
+                        results.fail(reference_id=task.reference_id, reason=f"Failed to classify: {e}")
+                    continue
+
+                span.set_attribute("app.prefilter.included", int((scores > self.classifier.threshold_).sum()))
+                for task, score in zip(batch, scores, strict=True):
+                    results.enhance(
+                        reference_id=task.reference_id,
+                        content=AnnotationEnhancement(
+                            annotations=[
+                                BooleanAnnotation(
+                                    scheme=self.settings.annotation_scheme_incl,
+                                    label=self.settings.annotation_label_prefilter,
+                                    value=score > self.classifier.threshold_,
+                                    score=score,
+                                )
+                            ],
+                        ),
+                        supersedes=task.supersedes,
+                        derived_from=task.derived_from,
+                    )
