@@ -1,9 +1,7 @@
 import logging
-from collections.abc import Callable, Generator
 from uuid import UUID
 
 from destiny_sdk.enhancements import Enhancement, EnhancementContent, TombstoneEnhancement
-from destiny_sdk.references import Reference
 from destiny_sdk.robots import LinkedRobotError
 from destiny_sdk.visibility import Visibility
 
@@ -14,71 +12,6 @@ _logger = logging.getLogger(__name__)
 
 class FailureRateThresholdExceededError(RuntimeError):
     pass
-
-
-def find_enhancements(
-    reference: Reference,
-    filters: dict[str, Callable[[Enhancement], bool]],
-    check_reference_id: bool = True,
-    skip_superseded: bool = False,
-) -> Generator[tuple[str, Enhancement]]:
-    """
-    Get all non-superseded enhancements that match the filters.
-
-    Typically, a robot should (and can) only supersede its own prior enhancements: therefore default to `check_reference_id=True`.
-    By default, ODS only sends non-superseded records, which makes checking redundant: therefore default to `skip_superseded=False`.
-
-    Example to find existing enhancements by this robot and inclusion enhancements:
-    ```python
-    enhancements = gather_dict(
-        find_enhancements(
-            reference,
-            {
-                # Find previous enhancements by this robot
-                "self": lambda e: isinstance(e.content, LinkedDataEnhancement) and e.source == config.robot_name,
-                # Find enhancements with inclusion label set to False
-                "incl": lambda e: isinstance(enhancement.content, AnnotationEnhancement) and any((
-                        isinstance(annotation, BooleanAnnotation)
-                    and annotation.scheme == config.upstream_scheme
-                    and annotation.label == config.upstream_label
-                    and annotation.value == False  # noqa: E712
-                    for annotation in e.content.annotations)),
-            },
-            check_reference_id=True,
-            skip_superseded=True,
-        ),
-    )
-    ```
-    """
-    # Reference without enhancements, end here.
-    if not reference.enhancements:
-        return
-
-    # Build list of superseded enhancements
-    superseded_ids: set[UUID]
-    if skip_superseded:
-        superseded_ids = {enhancement.supersedes for enhancement in (reference.enhancements or []) if enhancement.supersedes is not None}
-    else:
-        superseded_ids = set()
-
-    for enhancement in reference.enhancements:
-        # Skip superseded enhancement
-        if enhancement.id in superseded_ids:
-            continue
-        # Skip enhancements not directly for this reference (e.g. enhancement for duplicate)
-        if check_reference_id and enhancement.reference_id != reference.id:
-            continue
-        # Test for filters
-        for key, check in filters.items():
-            if check(enhancement):
-                yield key, enhancement
-
-
-def use_enhancement(key: str, enhancements: dict[str, list[Enhancement]], index: int = 0) -> Enhancement | None:
-    """Pick an enhancement from the lookup we built with `find_enhancements()`."""
-    if key not in enhancements or len(enhancements[key] or []) < (max(index, 0) + 1):
-        return None
-    return enhancements[key][index]
 
 
 class ResultHandler:
