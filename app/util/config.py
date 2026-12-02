@@ -188,7 +188,7 @@ class Settings(BaseSettings):
     enhancement_visibility: Visibility = Field(default=Visibility.PUBLIC, description="Visibility level for Enhancements")
     set_unseen_false: bool = Field(
         default=True,
-        description="If true, set BooleanAnnotation(value=False) for references that are not classified because of missing abstracts or chained prompts.",
+        description="If true, the LLM robot writes BooleanAnnotation(value=False) for prompts skipped after an earlier prompt excluded the reference.",
     )
     annotation_scheme_query: str = Field(default="search", description="Defines the value to use for BooleanAnnotation.scheme for search queries")
     annotation_scheme_incl: str = Field(
@@ -216,6 +216,11 @@ class Settings(BaseSettings):
     robot_name_query: str = "Climate and health (IC1) query robot"
     robot_name_prefilter: str = "Climate and health (IC1) pre-filter robot"
     robot_name_llm: str = "Climate and health (IC1) LLM 3-level inclusion robot"
+
+    supersede_existing_llm: bool = Field(
+        default=False,
+        description="If false, the LLM robot skips references that already have a live LLM annotation instead of prompting again.",
+    )
 
     max_failure_rate_query: float | None = Field(
         default=None,

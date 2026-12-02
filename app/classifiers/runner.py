@@ -15,7 +15,6 @@ from destiny_sdk.enhancements import (
 from destiny_sdk.references import Reference
 from destiny_sdk.robots import RobotAutomationIn
 
-from app.classifiers import load_classifier
 from app.util.enhancements import ResultHandler, find_enhancements
 from app.util.runner import Runner
 from app.util.util import gather_dict
@@ -54,13 +53,10 @@ class ClassificationRunner(Runner, ABC):
      12) Latest parent annotation is Tombstone and no existing self exists    -> Do nothing
 
     Cases 5–8 should have been a Tombstone upstream, so treating 9–12 the same way.
+    Robots never see tombstoned chains, so a Tombstone parent arrives as no parent at all, and a Tombstone self as no self.
 
     Produces per-reference error on multiple parent annotation chains with this scheme/label combination.
     """
-
-    def __init__(self, name: str) -> None:
-        super().__init__(name=name)
-        self.classifier = load_classifier(path=self.settings.model_prefilter)
 
     @property
     @abstractmethod
@@ -69,6 +65,10 @@ class ClassificationRunner(Runner, ABC):
     @property
     @abstractmethod
     def self_source(self) -> str: ...
+
+    @property
+    @abstractmethod
+    def max_failure_rate(self) -> float | None: ...
 
     def _automation_query(self) -> RobotAutomationIn:
         """Trigger whenever an enhancement from the parent robot changes on a reference."""
@@ -152,8 +152,11 @@ class ClassificationRunner(Runner, ABC):
         for reference in references:
             try:
                 existing_enhancements = gather_dict(find_enhancements(reference, self.enhancement_filter, check_reference_id=True, skip_superseded=True))
-                parent_has_include = len(existing_enhancements.get("parent-incl", [])) == 1
-                parent_has_exclude = len(existing_enhancements.get("parent-excl", [])) == 1
+                parent_includes = existing_enhancements.get("parent-incl", [])
+                parent_excludes = existing_enhancements.get("parent-excl", [])
+                parent_has_include = len(parent_includes) == 1
+                # Robots never see tombstones, so a withdrawn parent chain looks absent.
+                parent_has_exclude = len(parent_excludes) == 1 or not (parent_includes or parent_excludes)
                 self_has_anno = len(existing_enhancements.get("self-anno", [])) == 1
                 self_has_tomb = len(existing_enhancements.get("self-tomb", [])) == 1
                 abstract_is_valid = self._enhancements_to_text(existing_enhancements) is not None
@@ -255,7 +258,7 @@ class ClassificationRunner(Runner, ABC):
             robot_name=self.self_source,
             robot_version=self.settings.robot_version,
             enhancement_visibility=self.settings.enhancement_visibility,
-            max_batch_failure_rate=self.settings.max_failure_rate_prefilter,
+            max_batch_failure_rate=self.max_failure_rate,
             n_total=len(references),
             check_unique_reference_id=True,
             logger=self.loop_logger.getChild("results"),

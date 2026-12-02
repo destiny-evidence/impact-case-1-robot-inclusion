@@ -6,11 +6,16 @@ from uuid import UUID
 
 from destiny_sdk.enhancements import AnnotationEnhancement, BooleanAnnotation, Enhancement
 
+from app.classifiers import load_classifier
 from app.classifiers.runner import ClassificationRunner
 from app.util.enhancements import ResultHandler
 
 
 class EnhancementRunner(ClassificationRunner):
+    def __init__(self, name: str) -> None:
+        super().__init__(name=name)
+        self.classifier = load_classifier(path=self.settings.model_prefilter)
+
     @property
     def parent_source(self) -> str:
         return self.settings.robot_name_query
@@ -18,6 +23,10 @@ class EnhancementRunner(ClassificationRunner):
     @property
     def self_source(self) -> str:
         return self.settings.robot_name_prefilter
+
+    @property
+    def max_failure_rate(self) -> float | None:
+        return self.settings.max_failure_rate_prefilter
 
     async def _handle_classification(self, results: ResultHandler, needs_classification: list[tuple[UUID, dict[str, list[Enhancement]]]]) -> None:
         for index, batch in enumerate(batched(needs_classification, self.settings.batch_size_prefilter, strict=False)):
@@ -47,5 +56,5 @@ class EnhancementRunner(ClassificationRunner):
                             **self._enhancement_context(enhancements),  # type: ignore[arg-type]
                         )
                 except Exception as e:  # noqa: BLE001
-                    for reference_id, _enhancements in needs_classification:
+                    for reference_id, _enhancements in batch:
                         results.fail(reference_id=reference_id, reason=f"Failed to classify: {e}")

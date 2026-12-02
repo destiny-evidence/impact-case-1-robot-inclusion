@@ -36,6 +36,10 @@ class EnhancementRunner(ClassificationRunner):
     def self_source(self) -> str:
         return self.settings.robot_name_llm
 
+    @property
+    def max_failure_rate(self) -> float | None:
+        return self.settings.max_failure_rate_llm
+
     async def _annotate_reference(self, text: str) -> list[BooleanAnnotation]:
         """Run every prompt over one reference, stopping at the first exclusion."""
         annotations = []
@@ -47,9 +51,24 @@ class EnhancementRunner(ClassificationRunner):
             annotations.append(annotation)
             if not annotation.value:
                 break
+
+        if self.settings.set_unseen_false:
+            # Downstream robots match on the last label, so mark the prompts we skipped as excluded too.
+            excluded_by = annotations[-1].label
+            annotations.extend(
+                BooleanAnnotation(scheme=self.settings.annotation_scheme_incl, label=label, value=False, data={"skipped": f"excluded by {excluded_by}"})
+                for label in list(self.prompts)[len(annotations) :]
+            )
         return annotations
 
     async def _handle_classification(self, results: ResultHandler, needs_classification: list[tuple[UUID, dict[str, list[Enhancement]]]]) -> None:
+        if not self.settings.supersede_existing_llm:
+            # Temporary: the prompts haven't changed, so a live LLM annotation is still valid.
+            for reference_id, enhancements in needs_classification:
+                if enhancements.get("self-anno"):
+                    results.skip(reference_id=reference_id, reason="Existing LLM annotation")
+            needs_classification = [(reference_id, enhancements) for reference_id, enhancements in needs_classification if not enhancements.get("self-anno")]
+
         with self.tracer.start_as_current_span("llm.batch") as span:
             span.set_attribute("app.reference.count", len(needs_classification))
             texts = [cast("str", self._enhancements_to_text(enhancements)) for _reference_id, enhancements in needs_classification]
