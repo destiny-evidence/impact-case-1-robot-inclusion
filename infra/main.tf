@@ -47,6 +47,12 @@ resource "azurerm_container_app_environment" "this" {
     name                  = "Consumption"
     workload_profile_type = "Consumption"
   }
+
+  workload_profile {
+    name                  = "gpu-profile"
+    # https://learn.microsoft.com/en-us/azure/virtual-machines/sizes/overview?tabs=breakdownseries%2Cgeneralsizelist%2Ccomputesizelist%2Cmemorysizelist%2Cstoragesizelist%2Cgpusizelist%2Cfpgasizelist%2Chpcsizelist#gpu-accelerated
+    workload_profile_type = "Standard_NC4as_T4_v3" # Or "Consumption-GPU-NC8as-T4" / "NC24-A100"
+  }
 }
 
 locals {
@@ -154,4 +160,100 @@ resource "azurerm_container_app" "robot" {
   lifecycle {
     ignore_changes = [template[0].container[0].image]
   }
+}
+
+resource "azurerm_container_app" "gpu_robot" {
+  for_each = var.gpu_robots
+
+  name                         = local.robot_app_names[each.key]
+  resource_group_name          = azurerm_resource_group.this.name
+  container_app_environment_id = azurerm_container_app_environment.this.id
+  revision_mode                = "Single"
+  workload_profile_name        = "gpu-profile"
+  tags                         = local.minimum_resource_tags
+
+  identity {
+    type         = "UserAssigned"
+    identity_ids = [azurerm_user_assigned_identity.app.id]
+  }
+
+  registry {
+    server   = data.azurerm_container_registry.this.login_server
+    identity = azurerm_user_assigned_identity.app.id
+  }
+
+  secret {
+    name  = "robot-secret"
+    value = var.robot_secrets[each.key]
+  }
+
+  secret {
+    name = "otel-config"
+    value = jsonencode({
+      trace_endpoint = var.honeycomb_trace_endpoint
+      api_key        = var.honeycomb_api_key
+    })
+  }
+
+  template {
+    min_replicas = each.value.replicas
+    max_replicas = each.value.replicas
+
+    container {
+      name = each.key
+
+      # Placeholder only. The deploy workflow owns the image from then on, and
+      # the lifecycle block below stops Terraform reverting it.
+      image  = "mcr.microsoft.com/k8se/quickstart:latest"
+      memory = each.value.memory
+      # Container Apps requires cpu, but couples it to memory.
+      cpu     = tonumber(trimsuffix(each.value.memory, "Gi")) / 2
+      command = ["robot", local.robot_tasks[each.key]]
+
+      dynamic "env" {
+        for_each = merge(
+          local.shared_env,
+          {
+            ROBOT_ID           = each.value.robot_id
+            INTERVAL_SECONDS   = each.value.interval_seconds
+            BATCH_SIZE         = each.value.batch_size
+            CONCURRENT_BATCHES = each.value.concurrent_batches
+          },
+          each.value.extra_env,
+          var.extra_env,
+        )
+        content {
+          name  = env.key
+          value = tostring(env.value)
+        }
+      }
+
+      env {
+        name        = "ROBOT_SECRET"
+        secret_name = "robot-secret"
+      }
+
+      # Carries the Honeycomb ingest key, so it is a secret rather than a plain
+      # value in the dynamic env block above.
+      env {
+        name        = "OTEL_CONFIG"
+        secret_name = "otel-config"
+      }
+    }
+  }
+
+  # The deploy workflow, not Terraform, owns which image tag is live.
+  lifecycle {
+    ignore_changes = [template[0].container[0].image]
+  }
+}
+
+# Automatically install NVIDIA CUDA drivers on the Linux VM
+resource "azurerm_virtual_machine_extension" "nvidia_driver" {
+  name                       = "NvidiaGpuDriverLinux"
+  virtual_machine_id         = azurerm_linux_virtual_machine.gpu_robot.id
+  publisher                  = "Microsoft.HpcCompute"
+  type                       = "NvidiaGpuDriverLinux"
+  type_handler_version       = "1.11"
+  auto_upgrade_minor_version = true
 }
