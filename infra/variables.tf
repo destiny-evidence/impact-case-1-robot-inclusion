@@ -54,8 +54,26 @@ variable "robots" {
     extra_env          = optional(map(string), {})
   }))
   validation {
-    condition     = toset(keys(var.robots)) == toset(["query", "unmatch", "prefilter", "llm"])
-    error_message = "var.robots must have exactly the keys \"query\", \"unmatch\", \"prefilter\" and \"llm\"."
+    condition     = toset(keys(var.robots)) == toset(["query", "unmatch", "llm"])
+    error_message = "var.robots must have exactly the keys \"query\", \"unmatch\" and \"llm\"."
+  }
+}
+
+variable "gpu_robots" {
+  description = "One container app per entry. See local.robot_tasks for the command each runs."
+  type = map(object({
+    robot_id         = string
+    memory           = optional(string, "1Gi")
+    replicas         = optional(number, 1)
+    interval_seconds = optional(number, 30)
+    batch_size       = optional(number, 500)
+    # Batches in flight per container; lets one worker prompt while another does repository I/O.
+    concurrent_batches = optional(number, 1)
+    extra_env          = optional(map(string), {})
+  }))
+  validation {
+    condition     = toset(keys(var.robots)) == toset(["prefilter"])
+    error_message = "var.robots must have exactly the keys \"prefilter\"."
   }
 }
 
