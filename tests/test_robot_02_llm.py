@@ -145,3 +145,37 @@ def test_withdrawn_prefilter_chain_retracts_llm_annotation(
         assert tombstone.supersedes == existing.id
     else:
         assert fake_runner_dependencies.submitted == []
+
+
+def test_classifies_on_first_abstract(
+    fake_runner_dependencies: FakeRepository,
+    make_settings: MakeSettings,
+    install_settings: InstallSettings,
+    make_reference: MakeReference,
+    make_annotation: MakeAnnotation,
+    make_abstract: MakeAbstract,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The repository orders enhancements highest priority first, so the first abstract is the one to use."""
+    runner = _make_runner(monkeypatch, make_settings, install_settings)
+    reference = _classifiable_reference(make_reference, make_annotation, make_abstract, runner.settings.robot_name_prefilter)
+    preferred = make_abstract(reference.id, abstract="Preferred abstract on flooding. " * 20)
+    *rest, fallback = reference.enhancements or []
+    reference.enhancements = [*rest, preferred, fallback]
+
+    prompted: list[str] = []
+
+    async def fake_annotate(text: str) -> list[BooleanAnnotation]:
+        prompted.append(text)
+        return [BooleanAnnotation(scheme="domain-inclusion", label="destiny-high-recall", value=True)]
+
+    monkeypatch.setattr(runner, "_annotate_reference", fake_annotate)
+    fake_runner_dependencies.queue_batch([reference])
+
+    asyncio.run(runner._loop_task())  # noqa: SLF001
+
+    (submitted,) = fake_runner_dependencies.submitted
+    assert isinstance(submitted, Enhancement)
+    assert prompted == [f"Heat and health {preferred.content.abstract}"]  # type: ignore[union-attr]
+    assert preferred.id in (submitted.derived_from or [])
+    assert fallback.id not in (submitted.derived_from or [])

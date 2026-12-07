@@ -226,8 +226,8 @@ class ClassificationRunner(Runner, ABC):
         if not enhancements.get("title") or not enhancements.get("abstract"):
             return None
         text = (
-            f"{cast('BibliographicMetadataEnhancement', enhancements['title'][-1].content).title} "
-            f"{cast('AbstractContentEnhancement', enhancements['abstract'][-1].content).abstract}"
+            f"{cast('BibliographicMetadataEnhancement', enhancements['title'][0].content).title} "
+            f"{cast('AbstractContentEnhancement', enhancements['abstract'][0].content).abstract}"
         )
         if len(text) < self.settings.min_text_length:
             return None
@@ -238,8 +238,8 @@ class ClassificationRunner(Runner, ABC):
         return {
             "derived_from": [
                 # cast("UUID", enhancements["parent-incl"][0].id),  # we only include what the decision was based on, not what prompted it
-                cast("UUID", enhancements["title"][-1].id),
-                cast("UUID", enhancements["abstract"][-1].id),
+                cast("UUID", enhancements["title"][0].id),
+                cast("UUID", enhancements["abstract"][0].id),
             ],
             "supersedes": enhancements["self"][-1].id if enhancements.get("self") else None,
         }
